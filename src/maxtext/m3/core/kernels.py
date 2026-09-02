@@ -442,9 +442,18 @@ def is_cpu_mesh(mesh: Any = None) -> bool:
   return mesh_platform(mesh) == "cpu"
 
 
+@functools.lru_cache(maxsize=1)
+def _gpu_backend_is_rocm() -> bool:
+  """Returns True when this process's GPU backend is ROCm; `device.platform` is "gpu" for CUDA and ROCm alike."""
+  try:
+    return "rocm" in (jax.devices("gpu")[0].client.platform_version or "").lower()
+  except (RuntimeError, IndexError, AttributeError):
+    return False
+
+
 def cudnn_available(mesh: Any = None, config: Any = None) -> bool:
-  """Returns True when running on a GPU platform with JAX cuDNN dot-product attention support."""
-  return mesh_platform(mesh, config) == "gpu" and hasattr(jax.nn, "dot_product_attention")
+  """Returns True when running on a CUDA GPU platform with JAX cuDNN dot-product attention support."""
+  return mesh_platform(mesh, config) == "gpu" and not _gpu_backend_is_rocm() and hasattr(jax.nn, "dot_product_attention")
 
 
 def resolve_kernel_backend(
@@ -460,7 +469,8 @@ def resolve_kernel_backend(
   `'auto'` selects:
     - TPU: `KernelBackend.SPLASH` when sequence length is aligned to 128 and Splash is available,
       falling back to `KernelBackend.TOKAMAX` or `KernelBackend.JAX` when unaligned or unavailable.
-    - GPU: `KernelBackend.CUDNN` when available (else `KernelBackend.TOKAMAX` or `KernelBackend.JAX`).
+    - GPU: `KernelBackend.CUDNN` when available (else `KernelBackend.TOKAMAX` or `KernelBackend.JAX`);
+      `KernelBackend.JAX` on ROCm.
     - CPU: `KernelBackend.JAX` (pure JAX scaled dot-product attention).
 
   Explicit backends fail closed with `ValueError` (or `ImportError`) when unsupported on the target platform.
@@ -485,7 +495,8 @@ def resolve_kernel_backend(
     if platform == "gpu":
       if cudnn_available(mesh, config):
         return KernelBackend.CUDNN
-      if tokamax_available():
+      # Tokamax's GPU attention rejects ROCm devices (it parses compute_capability 'gfx950' as a CUDA float).
+      if tokamax_available() and not _gpu_backend_is_rocm():
         return KernelBackend.TOKAMAX
       return KernelBackend.JAX
     return KernelBackend.JAX

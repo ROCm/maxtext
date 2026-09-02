@@ -1,0 +1,179 @@
+# ROCm fork: tests without a hardware marker (upstream auto-marks them cpu_only) that fail on ROCm without
+# testing GPU functionality. On ROCm, tests/conftest.py marks these auto_cpu_only instead of running them,
+# and the rocm flavors in run_tests_coordinator.yml select `not auto_cpu_only`. Every other unmarked test
+# runs on ROCm. Tests marked cpu_only explicitly never run there, so they don't belong in this list.
+#
+# One node ID per line: a file, a class, or a single test (parameterized cases match by prefix).
+# Text after `#` is the reason. Drop an entry once the cause is fixed upstream.
+
+# Asserts JAX wrote a persistent cache entry, but JAX skips compilations faster than
+# jax_persistent_cache_min_compile_time_secs (1s) and this host compiles the deliberately tiny model in
+# ~0.7s. It runs its subprocess under JAX_PLATFORMS=cpu, so it covers no ROCm code.
+tests/unit/compile_cache_test.py::test_train_step_cache_hit
+
+# Asserts the CPU device has no slice_index; GPU devices have one, and _count_slices is right on them.
+tests/unit/m3/sharding_test.py::CountSlicesTest::test_devices_without_the_attribute_count_as_one_slice
+
+# Builds an nnx.Linear with param_dtype=float8_e4m3fn just for its param shapes; Flax's initializer runs
+# truncated_normal in fp8, which has no erf lowering on GPU. The test is about checkpoint loading.
+tests/unit/checkpointing_test.py::FP8DequantizeOnLoadTest::test_load_fp8_checkpoint_into_fp8_nnx_model
+
+# Splash (a TPU kernel) mask construction and validation; the decoupled lock's tokamax 0.0.12 lacks the
+# SplashConfig options attention_op.py passes (AI-Hypercomputer/maxtext#5983).
+tests/unit/attention_test.py::HCAStaticMaskTest::test_compressed_flash_missing_or_invalid_compress_ratio_raises
+tests/unit/attention_test.py::HCAStaticMaskTest::test_csa_flash_requires_indexer_mask
+tests/unit/attention_test.py::HCAStaticMaskTest::test_hca_flash_constructs_hcastaticmask
+
+# Checks that named Splash residuals let the remat policy skip recomputation (structure); same tokamax pin.
+tests/unit/cp_halo_attention_test.py::CpHaloAttentionTest::test_residual_checkpoint_name_enables_context_remat_policy
+
+# Scan-vs-unroll and scanned-vs-external-KV equivalence at CPU-tuned tolerances (1e-5); on GPU one element
+# in hundreds lands ~1.2e-5 away, which is float reassociation, not a GPU bug.
+tests/unit/nnx_decoders_test.py::TestQwen3_5ScannableBlock::test_nested_scan_matches_sequential_unroll
+tests/unit/nnx_decoders_test.py::TestQwen3NextScannableBlock::test_nested_scan_matches_sequential_unroll
+tests/unit/nnx_decoders_test.py::TestNNXDecoderDeepseekAndGemma4::test_gemma4_block_external_kv_cache_matches_scanned_path
+# Same class of CPU-tuned tolerance: one element in 64-512 misses by float reassociation, and the result flips
+# between runs as GPU autotuning picks a different accumulation order. The fp8 einsum asserts exact equality
+# with a dequantized reference; on GPU it is ~7e-5 relative away (unquantized would be ~6% away).
+tests/unit/kimi_k3_attn_res_test.py::KimiK3AttnResTest::test_buffer_commits_match_dynamic_block_list
+tests/unit/kimi_k3_kda_test.py::KimiK3KDATest::test_four_device_mesh_matches_single_device
+tests/unit/moe_padding_test.py::MaskedLossFunctionsTest::test_masked_sequence_mean
+tests/unit/moe_test.py::GetEinsumTest::test_fp8_einsum_quantizes_both_operands_fp8
+
+# Assert XLA:CPU/TPU HLO patterns that XLA:GPU lowers differently: async `all-gather-start(` instead of
+# `all-gather(`, all-gathers canonicalized to dimensions={0}, and a real reduce-scatter instead of
+# XLA:CPU's all-reduce + dynamic-slice decomposition.
+tests/unit/m3/model_sharding_test.py::PlacementTest::test_pure_tp_compiled_hlo_has_zero_weight_all_gather
+tests/unit/m3/moe_test.py::MultiDeviceEPAndTPTest::test_sequence_sharding_preserved_on_context_mesh_and_noop_when_disabled
+tests/unit/m3/model_sharding_test.py::SequenceParallelismTest::test_norm_and_residual_shard_over_tensor_and_lower_reduce_scatter
+
+# Runs its 8-device check in a JAX_PLATFORMS=cpu subprocess but compares against a loss the parent computed
+# on the GPU (0.16% apart).
+tests/unit/m3/granitemoe_test.py::GraniteMoeConformanceTest::test_check8_multi_mesh_zero_expert_all_gather_and_8dev_compound_parity
+
+# Self-test of the conformance checker (it must catch an injected mismatch); not GPU functionality.
+tests/unit/m3/conformance/conformance_test.py::ConformanceTest::test_check_8_negative_detection
+
+# Pallas TPU kernel (fused_qkv_proj) run with interpret=True; the kernel is TPU-only in production, so these cover no
+# ROCm code path. The bf16/fp8 tolerances are CPU-tuned: on GPU, about a third of bf16 outputs move by one ulp
+# (XLA excess-precision elision; xla_allow_excess_precision=false restores CPU-level agreement), which pushes
+# rms, or max with fp8 QK, past the limit.
+tests/unit/fused_qkv_test.py::FusedQkvProjTest::test_bf16_fp8_mode_matches_reference_qwen3_235b_two_row_tiles
+tests/unit/fused_qkv_test.py::FusedQkvProjTest::test_4d_splash_layout_and_fp8_qk_bf16_seq_minor
+tests/unit/fused_qkv_test.py::FusedQkvProjTest::test_4d_splash_layout_and_fp8_qk_fp8_qk_seq_minor
+
+# Same interpret-mode kernel. "Exact to the ulp" holds on CPU only: on GPU the full-shape reference GEMM and the
+# kernel's tiled GEMMs accumulate in a different order, ~1e-6 apart, beyond rtol=1e-6 / atol=5e-7.
+tests/unit/fused_qkv_test.py::FusedQkvProjTest::test_f32_mode_is_exact_qwen3_235b_two_row_tiles
+tests/unit/fused_qkv_test.py::FusedQkvProjTest::test_f32_mode_is_exact_small_16_heads_per_tile
+
+# Splash is a TPU-only kernel. These assert its validation messages (block size, layout, mesh) and its
+# context-parallel parity. On GPU the backend guard "KernelBackend 'splash' requires a TPU mesh/device"
+# fires first, so the expected message never appears. They cover no ROCm code path.
+tests/unit/m3/kernels_test.py::TestFailClosedValidation::test_short_or_unaligned_sequence_raises_on_splash
+tests/unit/m3/kernels_test.py::TestFailClosedValidation::test_invalid_layout_and_invalid_gqa_stacking_raise
+tests/unit/m3/kernels_test.py::TestFailClosedValidation::test_sharded_kv_sequence_and_missing_mesh_raise
+tests/unit/m3/kernels_test.py::test_splash_explicit_context_parallel_forward_and_grad_parity
+tests/unit/m3/kernels_test.py::TestSplashVsXlaParity::test_causal_gqa_seq_minor_and_max_logit_fwd_bwd_parity
+tests/unit/m3/kernels_test.py::TestSplashVsXlaParity::test_gqa_head_stacking_packed_segments_and_padding_isolation
+tests/unit/m3/kernels_test.py::TestSplashVsXlaParity::test_sliding_window_and_negative_control
+tests/unit/m3/kernels_test.py::TestSplashVsXlaParity::test_soft_cap_sinks_and_asymmetric_value_head_dim
+# XLA-vs-Splash parity on a live Qwen3 model; sa_gqa_head_stacking=True requires TPU/CPU Splash.
+tests/unit/m3/kernels_test.py::TestLiveQwen3AdoptionAndScan::test_qwen3_explicit_mesh_sequence_parallel_xla_vs_splash_grad_parity
+tests/unit/m3/kernels_test.py::TestLiveQwen3AdoptionAndScan::test_qwen3_scanned_auto_mesh_xla_vs_splash_param_grad_parity
+
+# Read Grain/ArrayRecord/TFRecord data from GCS or gcsfuse (/tmp/gcsfuse). The ROCm runners have no GCS
+# credentials, so the data files are not there. These test data loading, not GPU functionality.
+tests/unit/grain_data_processing_test.py::GrainArrayRecordMultiprocessingTest::test_batch_determinism
+tests/unit/grain_data_processing_test.py::GrainArrayRecordMultiprocessingTest::test_train_ds
+tests/unit/grain_data_processing_test.py::GrainArrayRecordProcessingWithMixtureConfigTest::test_train_ds
+tests/unit/grain_data_processing_test.py::GrainArrayRecordBestFitPackingTest::test_train_ds
+tests/unit/grain_data_processing_test.py::GrainTFRecordPreTokenizedProcessingTest::test_train_ds
+tests/unit/grain_data_processing_test.py::GrainFewerFilesThanHostsTest::test_allows_grain_worker_count_equal_to_files_per_host
+tests/unit/grain_data_processing_test.py::GrainFewerFilesThanHostsTest::test_raises_when_grain_worker_count_exceeds_files_per_host
+tests/unit/grain_data_processing_test.py::GrainFewerFilesThanHostsTest::test_train_ds
+tests/unit/grain_data_processing_test.py::GrainArrayRecordHFTokenizerTest::test_train_ds
+tests/unit/grain_data_processing_test.py::GrainArrayRecordProcessingTest::test_batch_determinism
+tests/unit/grain_data_processing_test.py::GrainArrayRecordProcessingTest::test_for_loop_repeatable
+tests/unit/grain_data_processing_test.py::GrainArrayRecordProcessingTest::test_train_ds
+tests/unit/grain_data_processing_test.py::GrainArrayRecordProcessingWithMultiSourceBlendingTest::test_train_ds
+tests/unit/grain_data_processing_test.py::GrainArrayRecordTiktokenTest::test_train_ds
+tests/unit/grain_data_processing_test.py::GrainParquetProcessingTest::test_batch_determinism
+tests/unit/grain_data_processing_test.py::GrainParquetProcessingTest::test_for_loop_repeatable
+tests/unit/grain_data_processing_test.py::GrainParquetProcessingTest::test_train_ds
+tests/unit/grain_data_processing_test.py::GrainTFRecordProcessingTest::test_batch_determinism
+tests/unit/grain_data_processing_test.py::GrainTFRecordProcessingTest::test_for_loop_repeatable
+tests/unit/grain_data_processing_test.py::GrainTFRecordProcessingTest::test_train_ds
+tests/unit/grain_data_processing_test.py::GrainSFTParquetProcessingTest::test_train_ds
+tests/integration/checkpointing_test.py::test_with_dot_product
+
+# Goodput monitoring needs GCP credentials before it reaches the mocked uploaders; without them it logs
+# "continuing with Goodput monitoring off", so the mocks are never called.
+tests/unit/goodput_utils_test.py::GoodputUtilsTest::test_monitor_goodput
+tests/unit/goodput_utils_test.py::GoodputUtilsTest::test_monitor_goodput_elastic
+tests/unit/goodput_utils_test.py::GoodputUtilsTest::test_monitor_rolling_window_goodput
+tests/unit/goodput_utils_test.py::GoodputUtilsTest::test_monitor_rolling_window_goodput_disabled
+tests/unit/goodput_utils_test.py::GoodputUtilsTest::test_monitor_rolling_window_goodput_propagates_body_exception
+tests/unit/goodput_utils_test.py::GoodputUtilsTest::test_monitor_rolling_window_goodput_start_failure_degrades_gracefully
+tests/unit/goodput_utils_test.py::GoodputUtilsTest::test_monitor_rolling_window_goodput_stop_failure_degrades_gracefully
+
+# Read the c4 dataset from GCS with anonymous credentials; the bucket denies them (storage.objects.get).
+tests/unit/hf_data_processing_test.py::HfDataProcessingTest::test_batch_determinism
+tests/unit/hf_data_processing_test.py::HfDataProcessingTest::test_for_loop_repeatable
+tests/unit/hf_data_processing_test.py::HfDataProcessingTest::test_train_ds
+tests/integration/train_tests.py::TrainTests::test_gpu_hf_input_pipeline
+
+# Setup needs GCS credentials (DefaultCredentialsError) or downloads gemma2-2b from GCS, which the ROCm runners cannot reach.
+tests/unit/tokenizer_test.py::TrainTokenizerTest::test_detokenize
+tests/unit/tokenizer_test.py::TrainTokenizerTest::test_tokenize
+tests/unit/tokenizer_test.py::HFTokenizerTest::test_tokenize
+tests/integration/smoke/train_tokenizer_smoke_test.py::TrainTokenizerFormatTest::test_arrayrecord
+tests/integration/smoke/train_tokenizer_smoke_test.py::TrainTokenizerFormatTest::test_parquet
+tests/integration/smoke/train_tokenizer_smoke_test.py::TrainTokenizerFormatTest::test_tfrecord
+
+
+# Expect an op named after every module, but XLA:GPU merges dots that share an operand (e.g. mlp/wi_0 and
+# mlp/wi_1), so the merged-away module keeps no op of its own. Scoping itself is checked by the other tests.
+tests/unit/m3/named_scopes_test.py::NamedScopesTest::test_scopes_name_modules_by_attribute_path_scanned
+tests/unit/m3/named_scopes_test.py::NamedScopesTest::test_scopes_name_modules_by_attribute_path_unrolled
+tests/unit/m3/named_scopes_test.py::NamedScopesTest::test_public_methods_nest_under_the_module_scope
+
+# Assert the CUDA choice (cuDNN) for backend="auto" on a mocked GPU mesh; on ROCm, auto resolves to JAX.
+tests/unit/m3/kernel_dispatch_test.py::TestKernelBackendDispatchAndAutoSelection::test_auto_selection_across_cpu_tpu_and_gpu_platforms
+tests/unit/m3/kernel_dispatch_test.py::TestKernelBackendDispatchAndAutoSelection::test_attention_from_config_resolves_default_autoselected_without_explicit_kernel_backend
+tests/unit/m3/kernel_dispatch_test.py::TestKernelBackendDispatchAndAutoSelection::test_attention_from_config_resolves_kernel_backend_modes
+
+# Decoupled tokamax==0.0.12 lacks tokamax._src.ops.kda and the newer SplashConfig options (AI-Hypercomputer/maxtext#5983).
+tests/unit/attention_test.py::AttentionTypeResolutionTest::test_ulysses_attention_op_accepts_full_and_selects_masks
+tests/unit/m3/conformance/conformance_test.py::RegisteredModelConformanceTest::test_glm5_3_flash_check_10_optimizer_step_and_frozen_weight_decay
+tests/unit/m3/conformance/conformance_test.py::RegisteredModelConformanceTest::test_glm5_3_flash_check_11_sharded_checkpoint_slice_load
+tests/unit/m3/conformance/conformance_test.py::RegisteredModelConformanceTest::test_glm5_3_flash_check_12_full_scale_topology_aot_and_remat_hbm
+tests/unit/m3/conformance/conformance_test.py::RegisteredModelConformanceTest::test_glm5_3_flash_check_1_scan_remat_equivalence
+tests/unit/m3/conformance/conformance_test.py::RegisteredModelConformanceTest::test_glm5_3_flash_check_2_param_and_grad_health
+tests/unit/m3/conformance/conformance_test.py::RegisteredModelConformanceTest::test_glm5_3_flash_check_3_non_param_state_stability
+tests/unit/m3/conformance/conformance_test.py::RegisteredModelConformanceTest::test_glm5_3_flash_check_4_aux_loss_grad_coupling
+tests/unit/m3/conformance/conformance_test.py::RegisteredModelConformanceTest::test_glm5_3_flash_check_6_no_post_init_param_constraints
+tests/unit/m3/conformance/conformance_test.py::RegisteredModelConformanceTest::test_glm5_3_flash_check_8_no_expert_weight_all_gather
+
+# tokamax parses ROCm's compute_capability 'gfx950' as a CUDA float; draft fix openxla/tokamax#1964.
+tests/unit/m3/wan/transformer_wan_test.py::WanModelTest::test_output_depends_on_timestep_and_text
+tests/unit/m3/wan/transformer_wan_test.py::WanModelTest::test_output_has_latent_shape_scanned
+tests/unit/m3/wan/transformer_wan_test.py::WanModelTest::test_output_has_latent_shape_unscanned
+tests/unit/m3/wan/transformer_wan_test.py::DotProductAttentionTest::test_keep_mask
+tests/unit/m3/wan/transformer_wan_test.py::DotProductAttentionTest::test_matches_reference_bhsd
+tests/unit/m3/wan/transformer_wan_test.py::DotProductAttentionTest::test_matches_reference_flat
+tests/unit/m3/wan/transformer_wan_test.py::DotProductAttentionTest::test_matches_reference_memory_efficient
+# Same tokamax bug. Its precision check reads jax.devices()[0], so a test-supplied CPU mesh still hits the GPU.
+tests/unit/m3/kernel_dispatch_test.py::TestBroadcastShardingNormalization::test_singleton_batch_kv_and_mqa_heads_across_4cpu_mesh
+tests/unit/m3/kernel_dispatch_test.py::TestNumericalParityAndGradients::test_decode_shifted_positions_parity_and_negative_control
+tests/unit/m3/kernel_dispatch_test.py::TestNumericalParityAndGradients::test_forward_and_backward_parity_across_backends
+tests/unit/m3/kernel_dispatch_test.py::TestNumericalParityAndGradients::test_float32_logits_gate_preserved_across_jax_auto_and_tokamax
+
+# ROCm PJRT does not implement InitializeCrossDeviceBarrier (batched_block_until_ready on multi-device).
+tests/unit/moe_ragged_truncation_test.py::MoeRaggedTruncationTest::test_2_and_3_dirty_empty_nan_grad_and_analytical_prefix_truncated_parity
+tests/unit/moe_ragged_truncation_test.py::MoeRaggedTruncationTest::test_4_exact_equality_with_dropless_when_no_shard_overflows_under_nan_empty
+tests/unit/moe_ragged_truncation_test.py::MoeRaggedTruncationTest::test_5_dropless_quantized_dispatch_zero_init_under_nan_empty
+
+# ROCm runtime error: HIP_ERROR_InvalidValue when setting memcpy d2d node params (streaming DiLoCo).
+tests/unit/diloco_fragmenter_test.py::SpmdStreamingTrainStepTest::test_each_step_syncs_and_applies_one_fragment_fsdp
+tests/unit/diloco_fragmenter_test.py::SpmdStreamingTrainStepTest::test_each_step_syncs_and_applies_one_fragment_tensor_parallel
