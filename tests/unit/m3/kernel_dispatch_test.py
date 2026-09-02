@@ -35,11 +35,17 @@ from maxtext.m3.models.qwen3.modeling_qwen3 import Qwen3Attention, Qwen3Decoder
 
 def _make_cpu_mesh(*, explicit: bool = False) -> jax.sharding.Mesh:
   """Builds a 2D (fsdp, tensor) mesh over available host CPU devices."""
-  n_dev = len(jax.devices())
+  # jax.devices() is the default backend's devices, which are GPUs on a GPU host; a "CPU" mesh must use CPU devices.
+  cpu_devices = jax.devices("cpu")
+  n_dev = len(cpu_devices)
   fsdp = max(1, n_dev // 2)
   tensor = max(1, n_dev // fsdp)
   return create_mesh(
-      ici={"fsdp": fsdp, "tensor": tensor}, dcn={"fsdp": 1, "tensor": 1}, axis_names=("fsdp", "tensor"), explicit=explicit
+      ici={"fsdp": fsdp, "tensor": tensor},
+      dcn={"fsdp": 1, "tensor": 1},
+      devices=cpu_devices,
+      axis_names=("fsdp", "tensor"),
+      explicit=explicit,
   )
 
 
