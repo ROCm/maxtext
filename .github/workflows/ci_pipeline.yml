@@ -44,16 +44,26 @@ on:
       GEMINI_API_KEY:
         required: false
   workflow_dispatch:
+    inputs:
+      rocm_only:
+        description: 'Run only ROCm jobs (manual runs only)'
+        type: boolean
+        required: false
+        default: false
   schedule:
-    # Run the job every 4 hours
-    - cron:  '0 */4 * * *'
+    - cron: '0 3 * * *'  # Daily 03:00 UTC
 
 concurrency:
-  # Dedup pull requests (canceling previous runs of the same workflow for same PR) and queue overlapping scheduled runs.
+  # Dedup pull requests (canceling previous runs of the same workflow for same PR) and queue overlapping scheduled runs;
+  # manual runs are deduped per (branch + actor).
+  # A run triggered by adding or removing an unrelated label (any label other than `scheduled-only`, `run-tpu7x`
+  # and `skip-ci-tests`, the labels that the entry jobs accept) gets its own group, so it never cancels a test
+  # run in progress.
   group: >
     ${{
       github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) ||
       github.event_name == 'schedule' && format('{0}-schedule', github.workflow) ||
+      github.event_name == 'workflow_dispatch' && format('{0}-manual-{1}-{2}', github.workflow, github.ref, github.actor) ||
       github.run_id
     }}
   cancel-in-progress: ${{ github.event_name != 'schedule' }}
@@ -243,7 +253,8 @@ jobs:
     if: |
       !cancelled() &&
       needs.analyze_code_changes.result == 'success' &&
-      needs.analyze_code_changes.outputs.run_tests == 'true'
+      needs.analyze_code_changes.outputs.run_tests == 'true' &&
+      vars.ROCM_ONLY != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.rocm_only)
     runs-on: linux-x86-n4-16-buildkit
     container: us-docker.pkg.dev/artifact-foundry-prod/docker-3p-trusted/google/cloud-sdk:528.0.0
     timeout-minutes: 15
@@ -327,7 +338,8 @@ jobs:
         (github.event_name != 'pull_request' ||
           needs.analyze_code_changes.outputs.is_scheduled_run == 'true' ||
           needs.analyze_code_changes.outputs.run_tpu7x_tests == 'true' ||
-          needs.analyze_code_changes.outputs.run_pathways_tests == 'true')))
+          needs.analyze_code_changes.outputs.run_pathways_tests == 'true'))) &&
+      vars.ROCM_ONLY != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.rocm_only)
     uses: ./.github/workflows/build_deps_image.yml
     with:
       repository_name: maxtext-test-images
@@ -349,7 +361,8 @@ jobs:
       (needs.analyze_code_changes.outputs.run_heavy_tests == 'true' &&
         (github.event_name != 'pull_request' ||
           needs.analyze_code_changes.outputs.is_scheduled_run == 'true' ||
-          needs.analyze_code_changes.outputs.run_tpu7x_tests == 'true')))
+          needs.analyze_code_changes.outputs.run_tpu7x_tests == 'true'))) &&
+      vars.ROCM_ONLY != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.rocm_only)
     uses: ./.github/workflows/build_deps_image.yml
     with:
       repository_name: maxtext-test-images
@@ -368,7 +381,8 @@ jobs:
       needs.resolve_deps_images.outputs.gpu_pre_train_missing == 'true' &&
       needs.resolve_deps_images.outputs.can_build == 'true' &&
       needs.analyze_code_changes.outputs.run_gpu_tests == 'true' &&
-      needs.analyze_code_changes.outputs.run_heavy_tests == 'true'
+      needs.analyze_code_changes.outputs.run_heavy_tests == 'true' &&
+      vars.ROCM_ONLY != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.rocm_only)
     uses: ./.github/workflows/build_deps_image.yml
     with:
       repository_name: maxtext-test-images
@@ -389,7 +403,7 @@ jobs:
     if: |
       !cancelled() &&
       needs.analyze_code_changes.result == 'success' &&
-      (needs.analyze_code_changes.outputs.run_tests == 'true' || needs.analyze_code_changes.outputs.run_notebooks == 'true')
+      (vars.ROCM_ONLY == 'true' || needs.analyze_code_changes.outputs.run_tests == 'true' || needs.analyze_code_changes.outputs.run_notebooks == 'true')
     uses: ./.github/workflows/build_package.yml
     with:
       maxtext_sha: ${{ inputs.maxtext_sha || github.sha }}
@@ -407,7 +421,8 @@ jobs:
         needs.dev_tests.result == 'success' &&
         github.event.pull_request.head.repo.fork == false &&
         github.actor != 'dependabot[bot]'
-      ))
+      )) &&
+      vars.ROCM_ONLY != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.rocm_only)
     uses: ./.github/workflows/run_jupyter_notebooks.yml
     strategy:
         fail-fast: false
@@ -438,7 +453,8 @@ jobs:
       (github.event_name != 'pull_request' || (
         needs.code_quality_check.result == 'success' &&
         needs.dev_tests.result == 'success'
-      ))
+      )) &&
+      vars.ROCM_ONLY != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.rocm_only)
     uses: ./.github/workflows/run_tests_coordinator.yml
     strategy:
       fail-fast: false
@@ -473,7 +489,8 @@ jobs:
       (github.event_name != 'pull_request' || (
         needs.code_quality_check.result == 'success' &&
         needs.dev_tests.result == 'success'
-      ))
+      )) &&
+      vars.ROCM_ONLY != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.rocm_only)
     uses: ./.github/workflows/run_tests_coordinator.yml
     strategy:
       fail-fast: false
@@ -512,7 +529,8 @@ jobs:
         needs.dev_tests.result == 'success' &&
         (needs.analyze_code_changes.outputs.is_scheduled_run == 'true' ||
           needs.analyze_code_changes.outputs.run_tpu7x_tests == 'true')
-      ))
+      )) &&
+      vars.ROCM_ONLY != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.rocm_only)
     uses: ./.github/workflows/run_tests_coordinator.yml
     strategy:
       fail-fast: false
@@ -554,7 +572,8 @@ jobs:
       (github.event_name != 'pull_request' || (
         needs.code_quality_check.result == 'success' &&
         needs.dev_tests.result == 'success'
-      ))
+      )) &&
+      vars.ROCM_ONLY != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.rocm_only)
     strategy:
       fail-fast: false
       matrix:
@@ -588,7 +607,8 @@ jobs:
       (github.event_name != 'pull_request' || (
         needs.code_quality_check.result == 'success' &&
         needs.dev_tests.result == 'success'
-      ))
+      )) &&
+      vars.ROCM_ONLY != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.rocm_only)
     uses: ./.github/workflows/run_tests_coordinator.yml
     strategy:
       fail-fast: false
@@ -622,7 +642,8 @@ jobs:
       (github.event_name != 'pull_request' || (
         needs.code_quality_check.result == 'success' &&
         needs.dev_tests.result == 'success'
-      ))
+      )) &&
+      vars.ROCM_ONLY != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.rocm_only)
     uses: ./.github/workflows/run_tests_coordinator.yml
     strategy:
       fail-fast: false
@@ -768,7 +789,8 @@ jobs:
       (github.event_name != 'pull_request' || (
         needs.code_quality_check.result == 'success' &&
         needs.dev_tests.result == 'success'
-      ))
+      )) &&
+      vars.ROCM_ONLY != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.rocm_only)
     uses: ./.github/workflows/run_pathways_tests.yml
     strategy:
       fail-fast: false
@@ -808,7 +830,8 @@ jobs:
       (github.event_name != 'pull_request' || (
         needs.code_quality_check.result == 'success' &&
         needs.dev_tests.result == 'success'
-      ))
+      )) &&
+      vars.ROCM_ONLY != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.rocm_only)
     uses: ./.github/workflows/run_pathways_tests.yml
     strategy:
       fail-fast: false
@@ -835,11 +858,47 @@ jobs:
       ci_test_metadata_artifact: ${{ needs.analyze_code_changes.outputs.ci_test_metadata_artifact }}
       changed_tests_uploaded: ${{ needs.analyze_code_changes.outputs.changed_tests_uploaded == 'true' }}
 
+  rocm-tests:
+    name: rocm-unit tests
+    needs: [analyze_code_changes, build_and_upload_maxtext_package]
+    if: |
+      !cancelled() &&
+      needs.build_and_upload_maxtext_package.result == 'success' &&
+      vars.ROCM_ONLY != 'true' && needs.analyze_code_changes.outputs.run_tests == 'true'
+    uses: ./.github/workflows/run_tests_coordinator.yml
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [rocm-unit]
+    with:
+      flavor: ${{ matrix.flavor }}
+      base_image: 'rocm-placeholder'
+      is_scheduled_run: ${{ github.event_name == 'schedule' }}
+      maxtext_sha: ${{ needs.build_and_upload_maxtext_package.outputs.maxtext_sha }}
+
+  rocm-decoupled-tests:
+    name: rocm-decoupled tests
+    needs: [analyze_code_changes, build_and_upload_maxtext_package]
+    if: |
+      !cancelled() &&
+      needs.build_and_upload_maxtext_package.result == 'success' &&
+      (vars.ROCM_ONLY == 'true' || (github.event_name == 'workflow_dispatch' && inputs.rocm_only) || needs.analyze_code_changes.outputs.run_tests == 'true')
+    uses: ./.github/workflows/run_tests_coordinator.yml
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [rocm-decoupled]
+    with:
+      flavor: ${{ matrix.flavor }}
+      base_image: 'rocm-placeholder'
+      is_scheduled_run: ${{ github.event_name == 'schedule' }}
+      maxtext_sha: ${{ needs.build_and_upload_maxtext_package.outputs.maxtext_sha }}
+
   all_tests_passed:
     # auto_label_pr.yml and Copybara match this check name; Copybara imports a "pull ready" PR once any run of it
     # passed on the PR's head commit. Keep this job name in sync.
     name: All Required Tests Passed
-    needs: [analyze_code_changes, resolve_deps_images, build_deps_tpu_pre_train, build_deps_tpu_post_train, build_deps_gpu_pre_train, build_and_upload_maxtext_package, dev_tests, tpu-pretrain-tests, tpu-posttrain-tests, tpu7x-tests, gpu-tests, cpu-pretrain-tests, cpu-posttrain-tests, decoupled_tests, maxtext_tpu_pathways_unit_tests, maxtext_tpu_pathways_integration_tests, code_quality_check, docs_build_check]
+    needs: [analyze_code_changes, resolve_deps_images, build_deps_tpu_pre_train, build_deps_tpu_post_train, build_deps_gpu_pre_train, build_and_upload_maxtext_package, dev_tests, tpu-pretrain-tests, tpu-posttrain-tests, tpu7x-tests, gpu-tests, cpu-pretrain-tests, cpu-posttrain-tests, decoupled_tests, maxtext_tpu_pathways_unit_tests, maxtext_tpu_pathways_integration_tests, code_quality_check, docs_build_check, rocm-tests, rocm-decoupled-tests]
     if: always()  # must fail, not skip, on cancel: skipped required checks count as passing
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -865,6 +924,8 @@ jobs:
           echo "Targeted Decoupled Tests result: ${NEEDS_DECOUPLED_TESTS_RESULT}"
           echo "Pathways Unit result: ${NEEDS_MAXTEXT_TPU_PATHWAYS_UNIT_TESTS_RESULT}"
           echo "Pathways Integration result: ${NEEDS_MAXTEXT_TPU_PATHWAYS_INTEGRATION_TESTS_RESULT}"
+          echo "ROCm Tests (Matrix) result: ${NEEDS_ROCM_TESTS_RESULT}"
+          echo "ROCm Decoupled Tests (Matrix) result: ${NEEDS_ROCM_DECOUPLED_TESTS_RESULT}"
 
           # Fail only if any job failed or was cancelled (skipped is OK)
           if [ "${{ contains(needs.*.result, 'failure') }}" == "true" ] || [ "${{ contains(needs.*.result, 'cancelled') }}" == "true" ]; then
@@ -906,12 +967,15 @@ jobs:
           NEEDS_GPU_TESTS_RESULT: ${{ needs.gpu-tests.result }}
           NEEDS_MAXTEXT_TPU_PATHWAYS_UNIT_TESTS_RESULT: ${{ needs.maxtext_tpu_pathways_unit_tests.result }}
           NEEDS_MAXTEXT_TPU_PATHWAYS_INTEGRATION_TESTS_RESULT: ${{ needs.maxtext_tpu_pathways_integration_tests.result }}
+          NEEDS_ROCM_TESTS_RESULT: ${{ needs.rocm-tests.result }}
+          NEEDS_ROCM_DECOUPLED_TESTS_RESULT: ${{ needs.rocm-decoupled-tests.result }}
 
   all_notebooks_passed:
     # Copybara matches this check name; keep it in sync.
     name: All Notebooks Passed
     needs: [analyze_code_changes, build_and_upload_maxtext_package, maxtext_jupyter_notebooks]
-    if: always()  # must fail, not skip, on cancel (see all_tests_passed)
+    # must fail, not skip, on cancel (see all_tests_passed); the ROCm-only gate skips it on those runs.
+    if: ${{ vars.ROCM_ONLY != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.rocm_only) && always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
