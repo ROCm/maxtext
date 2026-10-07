@@ -43,6 +43,7 @@ from maxtext.kernels.ragged.ragged_sort import ring_ragged_unsort
 from maxtext.utils import max_logging
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
+from maxtext.utils import rocm_tokamax
 from maxtext.utils.sharding import (
     create_sharding,
     get_logical_axis_rules,
@@ -1542,14 +1543,18 @@ class RoutedMoE(nnx.Module):
       use_custom_vjp_gmm = self.config.use_tokamax_gmm or self.config.megablox
 
       if is_tokamax_v1_unquantized:
-        # tokamax v1 (unquantized)
+        # tokamax v1 (unquantized). Off TPU the Mosaic kernel does not apply; on ROCm the Pallas
+        # Triton one does once Tokamax's NVIDIA-only capability checks are relaxed.
+        on_tpu = self.mesh.devices.flat[0].platform == "tpu"
+        if not on_tpu:
+          rocm_tokamax.enable()
         output = tokamax.ragged_dot(
             lhs=inputs,
             rhs=kernel,
             group_sizes=tokamax_group_sizes,
             precision=jax.lax.Precision.DEFAULT,
             preferred_element_type=self.dtype,
-            implementation="mosaic",
+            implementation="mosaic" if on_tpu else "triton",
             # `group_offset` is not yet supported
             group_offset=None,
         )
