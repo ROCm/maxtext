@@ -16,6 +16,39 @@
 
 # MaxText
 
+> ## This branch: FlyDSL MXFP8 MoE training for DeepSeek-V3 on AMD Instinct MI355X
+>
+> The routed experts run on [FlyDSL](https://github.com/ROCm/FlyDSL) MXFP8 grouped GEMMs, called from JAX through
+> jax-flydsl. Settings, results and limits: [`docs/guides/flydsl_mxfp8_deepseek_v3.md`](docs/guides/flydsl_mxfp8_deepseek_v3.md).
+>
+> **1. Install** (once per node, about 20 minutes). Start the public ROCm JAX container, clone this branch, and run the
+> setup script. It installs the pinned package versions (`scripts/flydsl/requirements-flydsl.txt`), jax-flydsl with
+> FlyDSL 0.3.2, and builds Primus-Turbo v0.6.0 (DeepEP) and Transformer Engine from source. It ends with `SETUP_OK`.
+>
+> ```bash
+> docker run -it --network=host --ipc=host --device=/dev/kfd --device=/dev/dri --group-add video \
+>   --security-opt seccomp=unconfined -v $HOME:$HOME rocm/jax:rocm7.14-jax0.10.0-py3.12 bash
+> cd ~ && git clone -b flydsl-mxfp8/deepseek-v3 https://github.com/ROCm/maxtext.git maxtext
+> JAX_FLYDSL_REPO=<jax-flydsl git URL> bash maxtext/scripts/flydsl/setup.sh ~/flydsl-moe
+> ```
+>
+> Run from outside `/workspace`: the image keeps a JAX source tree there that shadows the installed JAX. For multi-node
+> runs, also install your network's RDMA libraries in the container.
+>
+> **2. Train** (run on every node, `NODE_RANK` 0 to `NNODES`-1):
+>
+> ```bash
+> RECIPE=mxfp8 MODEL=deepseek NNODES=2 NODE_RANK=0 COORDINATOR=<node 0 address> \
+> MAXTEXT_DIR=~/maxtext JAX_FLYDSL=~/flydsl-moe/jax-flydsl TE_SITE=~/flydsl-moe/te_site OUTPUT_DIR=~/out/run1 \
+> DATASET=c4 C4_FILES='<glob of allenai/c4 en train shards>' TOKENIZER=<tokenizer dir> LAYERS=16 STEPS=750 \
+> bash maxtext/scripts/flydsl/run_moe.sh
+> ```
+>
+> `RECIPE=bf16` runs the Transformer Engine BF16 baseline of the comparison with the same settings. It does not run
+> from this branch: it needs a MaxText checkout whose Transformer Engine expert path has DeepEP dispatch, and JAX
+> 0.11.2 (see the guide). `DRY_RUN=1` prints the resolved command without training. Logs go to `OUTPUT_DIR/rank-*/train.log`. The header of `scripts/flydsl/run_moe.sh` lists
+> every variable.
+
 [![MaxText Tests](https://github.com/AI-Hypercomputer/maxtext/actions/workflows/ci_pipeline.yml/badge.svg?event=schedule)](https://github.com/AI-Hypercomputer/maxtext/actions/workflows/ci_pipeline.yml)
 [![PyPI version](https://img.shields.io/pypi/v/maxtext)](https://pypi.org/project/maxtext/)
 

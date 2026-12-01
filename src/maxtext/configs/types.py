@@ -862,7 +862,7 @@ class Attention(BaseModel):
 
   attention: str = Field(
       "autoselected",
-      description="The attention algorithm to use (dot_product, flash, cudnn_flash_te, vllm_rpa, vllm_batched_rpa, etc).",
+      description="The attention algorithm to use (dot_product, flash, cudnn_flash_te, flydsl_flash, vllm_rpa, vllm_batched_rpa, etc).",
   )
   attention_type: Literal["global", "local_sliding", "chunk", "mla", "full", "compressed", "block_diffusion"] = Field(
       "global", description="The variant of attention to use."
@@ -1749,6 +1749,30 @@ class MoEKernels(BaseModel):
           "Incompatible with megablox and use_tokamax_gmm; quantization is not supported yet. "
           "Requires one local device per process: TE v1 copies group_sizes D2H and deadlocks "
           "in single-process multi-device shard_map."
+      ),
+  )
+  use_flydsl_moe: bool = Field(
+      False,
+      description=(
+          "Run the routed experts through FlyDSL MXFP8 grouped GEMMs (the jax_flydsl package). Tokens reach the "
+          "experts through Primus-Turbo DeepEP within the node, one row per (token, GPU), in dropless expert tiers "
+          "whose size follows ragged_buffer_factor. Requires one process per node driving all its GPUs."
+      ),
+  )
+  use_flydsl_glu_epilogue: bool = Field(
+      False,
+      description=(
+          "With use_flydsl_moe, compute gate and up in one grouped GEMM that applies silu(gate) * up in its "
+          "epilogue. Needs a silu gate and prefuse_moe_weights=True; the fused weight is stored in the GEMM's "
+          "tile order."
+      ),
+  )
+  flydsl_mxfp8_fsdp_weight_gather: bool = Field(
+      False,
+      description=(
+          "With use_flydsl_moe, all-gather the FSDP-sharded expert weights as MXFP8 (one 8-bit copy with 32x32 tile "
+          "scales, about half the bytes of BF16) instead of letting XLA gather them in BF16. Weight gradients are "
+          "reduce-scattered in BF16."
       ),
   )
 
@@ -4785,6 +4809,58 @@ class MaxTextConfig(
           "do not pass several devices to a single process."
       )
 
+  def _validate_flydsl_moe(self):
+    """Validates the FlyDSL expert path and the DeepEP exchange it runs behind."""
+    if not self.use_flydsl_moe:
+      if self.use_flydsl_glu_epilogue or self.flydsl_mxfp8_fsdp_weight_gather:
+        raise ValueError("use_flydsl_glu_epilogue and flydsl_mxfp8_fsdp_weight_gather require use_flydsl_moe=True.")
+      return
+    if not self.sparse_matmul or self.megablox or self.use_tokamax_gmm or self.use_te_grouped_gemm:
+      raise ValueError(
+          "use_flydsl_moe requires sparse_matmul=True and megablox, use_tokamax_gmm and use_te_grouped_gemm off."
+      )
+    if self.quantization:
+      raise ValueError(f"use_flydsl_moe brings its own MXFP8; set quantization='' (got {self.quantization!r}).")
+    if self.dtype != DType.BFLOAT16:
+      raise ValueError("use_flydsl_moe requires dtype=bfloat16 (DeepEP exchanges bfloat16 rows).")
+    if self.num_moe_emb_chunks > 0 or self.use_ring_of_experts or self.moe_flat_fsdp_weights:
+      raise ValueError("use_flydsl_moe does not support num_moe_emb_chunks > 0, use_ring_of_experts or moe_flat_fsdp_weights.")
+    if self.ici_tensor_parallelism * self.dcn_tensor_parallelism > 1:
+      raise ValueError("use_flydsl_moe requires tensor parallelism 1.")
+    if self.dcn_expert_parallelism > 1:
+      raise ValueError("use_flydsl_moe runs DeepEP within a node; dcn_expert_parallelism must be 1.")
+    if self.ici_expert_parallelism != jax.local_device_count():
+      raise ValueError(
+          "use_flydsl_moe requires ici_expert_parallelism to equal jax.local_device_count(), because DeepEP spans "
+          f"every local GPU. Got ici_expert_parallelism={self.ici_expert_parallelism}, "
+          f"local_device_count={jax.local_device_count()}."
+      )
+    if not 1 < self.ici_expert_parallelism <= 8 or self.num_experts % self.ici_expert_parallelism:
+      raise ValueError("use_flydsl_moe requires 2 to 8 expert-parallel GPUs that divide num_experts evenly.")
+    if self.ragged_buffer_factor <= 0:
+      raise ValueError("use_flydsl_moe sizes its expert tiers with ragged_buffer_factor; set it > 0 (e.g. 2.0).")
+    if self.mlp_bias and self.use_flydsl_glu_epilogue:
+      raise ValueError("use_flydsl_glu_epilogue does not support mlp_bias; the fused GEMM has no bias input.")
+    if self.use_flydsl_glu_epilogue and (self.mlp_activations[0] != "silu" or not self.prefuse_moe_weights):
+      raise ValueError(
+          "use_flydsl_glu_epilogue needs a silu gate and prefuse_moe_weights=True, got "
+          f"mlp_activations={self.mlp_activations}, prefuse_moe_weights={self.prefuse_moe_weights}."
+      )
+    if self.flydsl_mxfp8_fsdp_weight_gather and (
+        self.shard_exp_on_fsdp or self.use_2d_fsdp_sharding or self.shard_embed_moe_on_fsdp
+    ):
+      raise ValueError(
+          "flydsl_mxfp8_fsdp_weight_gather gathers the embedding dim itself; it does not combine with "
+          "shard_exp_on_fsdp, use_2d_fsdp_sharding or shard_embed_moe_on_fsdp."
+      )
+    try:
+      # Also loads FlyDSL before Transformer Engine pulls in torch at trace time: each carries an LLVM, and the second
+      # to register its command-line options aborts the process. This runs after jax.distributed is initialized.
+      import jax_flydsl  # pylint: disable=import-outside-toplevel,unused-import
+      import primus_turbo.jax.lax.moe  # pylint: disable=import-outside-toplevel,unused-import
+    except ImportError as e:
+      raise ValueError("use_flydsl_moe requires the jax_flydsl and primus_turbo packages.") from e
+
   def _validate_te_comm_gemm_overlap(self):
     """Validates that te_comm_gemm_overlap is used with supported settings to enable TE Collective GEMM ops."""
     te_has_distributed_env = jax.local_device_count() == 1 and jax.distributed.is_initialized()
@@ -6897,6 +6973,7 @@ class MaxTextConfig(
         raise ValueError("GMM v2 is not supported with a batch split schedule.")
 
     self._validate_te_grouped_gemm()
+    self._validate_flydsl_moe()
 
     if self.use_gmm_v2_heuristic_tiling and not self.use_gmm_v2:
       raise ValueError("`use_gmm_v2_heuristic_tiling=True` requires `use_gmm_v2=True`.")

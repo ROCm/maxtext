@@ -44,7 +44,7 @@ from maxtext.kernels.ragged.ragged_sort import ring_ragged_unsort
 from maxtext.kernels.ragged.ragged_sort_tc import ring_ragged_sort_tc
 from maxtext.kernels.ragged.ragged_sort_tc import ring_ragged_unsort_tc
 from maxtext.kernels.ragged.ragged_sort_tc import tc_buffer_row_weights
-from maxtext.layers import attentions, linears, nnx_wrappers, quantizations
+from maxtext.layers import attentions, linears, moe_dedup, nnx_wrappers, quantizations
 from maxtext.layers.initializers import NdInitializer, default_bias_init, nd_dense_init
 from maxtext.utils import max_logging
 from maxtext.utils import max_utils
@@ -274,6 +274,61 @@ def _take_along_last_axis_dense_vjp_bwd(num_classes, indices, g):
 
 
 take_along_last_axis_dense_vjp.defvjp(_take_along_last_axis_dense_vjp_fwd, _take_along_last_axis_dense_vjp_bwd)
+
+
+_deepep_ready = False
+
+
+def _ensure_deepep_setup(mesh, hidden_bytes):
+  """Sets up Primus-Turbo DeepEP once per process; its exchange buffers span every local GPU (use_flydsl_moe)."""
+  global _deepep_ready  # pylint: disable=global-statement
+  if _deepep_ready:
+    return
+  import primus_turbo.jax  # pylint: disable=import-outside-toplevel
+
+  primus_turbo.jax.initialize()  # registers the primitives, which an in-place build does not do on import
+  try:
+    from primus_turbo.jax.lax.moe import setup  # pylint: disable=import-outside-toplevel
+  except ImportError:
+    setup = None  # older Primus-Turbo sets itself up on the first dispatch
+  if setup is not None:
+    setup(mesh=mesh, ep_axis_name="expert", hidden_bytes=hidden_bytes)
+  _deepep_ready = True
+
+
+def _scale_rows(h, row_weights):
+  """`h * row_weights` in h's dtype: the product is quantized to MXFP8 next, so a float32 copy would buy nothing."""
+  return h * row_weights.astype(h.dtype)
+
+
+def _expert_bias_rows(bias, group_sizes, rows):
+  """Per-row expert bias in an expert-grouped layout; rows past the last group read zeros (and drop their gradient)."""
+  ends = jnp.cumsum(group_sizes.astype(jnp.int32))
+  expert = jnp.searchsorted(ends, jnp.arange(rows, dtype=jnp.int32), side="right")
+  return _gather_expert_bias(bias, expert)
+
+
+@jax.custom_vjp
+def _gather_expert_bias(bias, expert):
+  """`bias[expert]`, zero where `expert` is out of range."""
+  return bias.at[expert].get(mode="fill", fill_value=0)
+
+
+def _gather_expert_bias_fwd(bias, expert):
+  # The empty [E, 0] array carries the bias's expert count and dtype into the backward.
+  return _gather_expert_bias(bias, expert), (expert, jnp.zeros((bias.shape[0], 0), bias.dtype))
+
+
+def _gather_expert_bias_bwd(res, grad):
+  # The gather's own transpose is a scatter-add of every row into a few expert rows, which serializes on atomics.
+  # The same per-expert row sum as a one-hot [E, rows] @ grad [rows, N] is a small GEMM.
+  expert, like = res
+  onehot = (expert[None, :] == jnp.arange(like.shape[0], dtype=expert.dtype)[:, None]).astype(grad.dtype)
+  grad_bias = jnp.dot(onehot, grad, preferred_element_type=jnp.float32).astype(like.dtype)
+  return grad_bias, np.zeros(expert.shape, jax.dtypes.float0)
+
+
+_gather_expert_bias.defvjp(_gather_expert_bias_fwd, _gather_expert_bias_bwd)
 
 
 def get_batchsplit_init_kernel_axes():
@@ -1185,16 +1240,18 @@ class RoutedMoE(nnx.Module):
       self.wi_1 = jnp.zeros((num_experts, self.moe_expert_input_dim, intermediate_dim))
       self.wo = jnp.zeros((num_experts, intermediate_dim, self.moe_expert_input_dim))
     elif self.config.prefuse_moe_weights:
-      self.wi = nnx.Param(
-          self.kernel_init(
-              self.rngs.params(),
-              (num_experts, self.moe_expert_input_dim, moe_intermediate_dim * 2),
-              weight_dtype,
-              kernel_in_axis,
-              kernel_out_axis,
-          ),
-          out_sharding=self.wi_kernel_axes,
+      wi = self.kernel_init(
+          self.rngs.params(),
+          (num_experts, self.moe_expert_input_dim, moe_intermediate_dim * 2),
+          weight_dtype,
+          kernel_in_axis,
+          kernel_out_axis,
       )
+      # With use_flydsl_glu_epilogue the GLU GEMM reads this parameter in its own tile order (gate and up interleaved in
+      # 128-column tiles, see moe_bridge.pack_glu_columns). A fresh random init is the same distribution in any column
+      # order, so it is used as is; reordering it here made a full copy of every layer's weight at once and ran out of
+      # memory at 24 layers. shortcut: a checkpoint saved in the plain [gate | up] layout must be packed before loading.
+      self.wi = nnx.Param(wi, out_sharding=self.wi_kernel_axes)
       self.wo = nnx.Param(
           self.kernel_init(
               self.rngs.params(),
@@ -2800,6 +2857,11 @@ class RoutedMoE(nnx.Module):
         w0_pspec = self._logical_to_mesh_axes((None, "mlp_no_fsdp", None))
         w1_pspec = self._logical_to_mesh_axes((None, "mlp_no_fsdp", None))
         wo_pspec = self._logical_to_mesh_axes((None, "mlp_no_fsdp", None))
+      elif self.config.flydsl_mxfp8_fsdp_weight_gather:
+        # Keep embed_moe FSDP-sharded: _moe_body all-gathers it as MXFP8.
+        w0_pspec = self._logical_to_mesh_axes(("exp", "embed_moe", "mlp_no_fsdp"))
+        w1_pspec = self._logical_to_mesh_axes(("exp", "embed_moe", "mlp_no_fsdp"))
+        wo_pspec = self._logical_to_mesh_axes(("exp", "mlp_no_fsdp", "embed_moe"))
       elif self.config.shard_embed_moe_on_fsdp and explicitly_weight_ag():
         # Keep embed_moe sharded so we can manually QAG it over FSDP
         if self.config.moe_flat_fsdp_weights:
@@ -3638,6 +3700,97 @@ class RoutedMoE(nnx.Module):
       )
       return output0, output1, gmm_fn, routing, route_metadata, wo_bias
 
+    def flydsl_moe(
+        x, logits, pre_bias_logits, w0, w1, wo, w0_bias, w1_bias, wo_bias, rngs, input_ids, forced_routed_experts, per_expert_scale
+    ):
+      """use_flydsl_moe: route, DeepEP dispatch, FlyDSL MXFP8 expert FFN over dropless expert tiers, DeepEP combine."""
+      from maxtext.integration.flydsl import moe_bridge  # pylint: disable=import-outside-toplevel
+      from primus_turbo.jax.lax.moe import moe_combine, moe_dispatch  # pylint: disable=import-outside-toplevel
+
+      _ensure_deepep_setup(self.mesh, self.config.emb_dim * 2)
+      if self.config.flydsl_mxfp8_fsdp_weight_gather:
+        # Once per layer, outside the tier loop, so recomputed tiers reuse the gathered weights.
+        wi_axes = tuple(ax for ax, _ in get_active_sharding_axes(w0_pspec[1], 1))
+        wo_axes = tuple(ax for ax, _ in get_active_sharding_axes(wo_pspec[2], 2))
+        if wi_axes:
+          w0 = moe_bridge.gather_mxfp8_weight(w0, wi_axes, 1)
+          if not self.config.use_flydsl_glu_epilogue:  # the GLU GEMM reads only the packed w0
+            w1 = moe_bridge.gather_mxfp8_weight(w1, wi_axes, 1)
+        if wo_axes:
+          wo = moe_bridge.gather_mxfp8_weight(wo, wo_axes, 2)
+
+      batch_size, sequence_length, _ = x.shape
+      num_tokens = batch_size * sequence_length
+      num_ep = self.get_expert_parallelism_size()
+      weights, selected_experts = self.get_topk(
+          logits, pre_bias_logits, rngs, input_ids, forced_routed_experts, per_expert_scale=per_expert_scale
+      )
+      lb_loss = None
+      if self.config.load_balance_loss_weight > 0.0 and not self.is_hash_routing:
+        probs_logits = pre_bias_logits if pre_bias_logits is not None else logits
+        softmax_probs = jax.nn.softmax(probs_logits.astype(jnp.float32), axis=-1).astype(self.dtype)
+        lb_loss = self.load_balance_loss(selected_experts, softmax_probs)
+      bias_updates = None
+      if self.should_update_load_balance():
+        bias_updates = calculate_expert_counts(selected_experts, self.config.num_experts, axis_names=bias_update_axis_names)
+
+      # DeepEP delivers one row per (token, GPU), with the token's local expert ids on that GPU (-1 elsewhere).
+      recv_x, recv_idx, recv_weights, handle = moe_dispatch(
+          x.reshape(num_tokens, -1),
+          topk_idx=selected_experts.reshape(num_tokens, -1).astype(jnp.int32),
+          topk_weights=weights.reshape(num_tokens, -1).astype(jnp.float32),
+          num_experts=self.num_experts,
+          expert_alignment=1,
+      )
+      # The receive buffer is sized for the worst case; rows past what arrived hold stale data.
+      num_received = handle[0][num_ep - 1, jax.lax.axis_index(self._expert_parallelism_name)]
+      recv_idx = jnp.where((jnp.arange(recv_idx.shape[0]) < num_received)[:, None], recv_idx, -1)
+
+      clamp_limit = None
+      if (
+          self.config.decoder_block
+          in (ctypes.DecoderBlockType.DEEPSEEK, ctypes.DecoderBlockType.DEEPSEEK4, ctypes.DecoderBlockType.HY4)
+          and self.config.mlp_activations_limit > 0.0
+      ):
+        clamp_limit = float(self.config.mlp_activations_limit)
+
+      def expert_fn(rows, row_weights, group_sizes, *, save_residuals):
+        offsets = moe_bridge.group_offsets_from_sizes(group_sizes)
+        if self.config.use_flydsl_glu_epilogue:
+          activated = moe_bridge.glu(rows, w0, offsets, clamp_limit)
+        else:
+          output0, output1 = moe_bridge.gate_up(rows, w0, w1, offsets)
+          if self.config.mlp_bias:
+            output0 = output0 + _expert_bias_rows(w0_bias, group_sizes, output0.shape[0])
+            output1 = output1 + _expert_bias_rows(w1_bias, group_sizes, output1.shape[0])
+          activated = self.apply_ffn_activation(output0, output1)
+        # The router weight goes on the down-projection input: each received row is summed over its experts
+        # before the combine, so it cannot be applied afterwards.
+        out = moe_bridge.experts(_scale_rows(activated, row_weights[:, None]), wo, offsets)
+        if self.config.mlp_bias:  # the router weight went onto the down-projection input, so it scales the bias too
+          bias = _expert_bias_rows(wo_bias, group_sizes, out.shape[0]).astype(jnp.float32)
+          out = (out.astype(jnp.float32) + row_weights.astype(jnp.float32)[:, None] * bias).astype(out.dtype)
+        return adc.checkpoint_name(out, "mlpwo") if save_residuals else out
+
+      capacity = self.get_ragged_buffer_size(
+          num_tokens * self.num_experts_per_tok,
+          num_ep,
+          self.config.num_experts,
+          self.num_experts_per_tok,
+          self.config.ragged_buffer_factor,
+      )
+      aggregated, _, _ = moe_dedup.dedup_receive_combine(
+          recv_x,
+          recv_idx,
+          recv_weights,
+          expert_fn,
+          num_experts=self.config.num_experts // num_ep,
+          capacity=capacity,
+          dropless=True,
+      )
+      output = moe_combine(aggregated.astype(jnp.bfloat16), handle=handle).reshape(batch_size, sequence_length, -1)
+      return output.astype(self.dtype), lb_loss, bias_updates, False, None, None, (w0, w1, wo)
+
     def _moe_body(
         x,
         logits,
@@ -3656,6 +3809,22 @@ class RoutedMoE(nnx.Module):
         return_weights=False,
         per_expert_scale=None,
     ):
+      if self.config.use_flydsl_moe:
+        return flydsl_moe(
+            x,
+            logits,
+            pre_bias_logits,
+            w0,
+            w1,
+            wo,
+            w0_bias,
+            w1_bias,
+            wo_bias,
+            rngs,
+            sharded_input_ids,
+            forced_routed_experts,
+            per_expert_scale,
+        )
       batch_size, sequence_length, embed_dim = x.shape
       if self.config.num_moe_emb_chunks > 0:
         output0, output1, gmm_fn, routing, route_metadata, wo_bias = moe_emb_chunking(
@@ -5443,9 +5612,12 @@ class RoutedMoE(nnx.Module):
     elif cfg.prefuse_moe_weights:
       wi_scale = self.wi_scale[...] if self.wi_scale is not None else None
       wi = quantizations.dequantize_weight(self.wi[...], wi_scale, self.dtype)
-      n = wi.shape[-1] // 2
-      w0_kernel = wi[..., :n]
-      w1_kernel = wi[..., n:]
+      if cfg.use_flydsl_glu_epilogue:
+        w0_kernel = w1_kernel = wi  # packed for the GLU GEMM: halving it would split gate/up pairs
+      else:
+        n = wi.shape[-1] // 2
+        w0_kernel = wi[..., :n]
+        w1_kernel = wi[..., n:]
     else:
       wi_0_scale = self.wi_0_scale[...] if self.wi_0_scale is not None else None
       wi_1_scale = self.wi_1_scale[...] if self.wi_1_scale is not None else None
