@@ -1,0 +1,97 @@
+diff --git a/csrc/jax/bindings_jax.cpp b/csrc/jax/bindings_jax.cpp
+index 4299094..abb693c 100644
+--- a/csrc/jax/bindings_jax.cpp
++++ b/csrc/jax/bindings_jax.cpp
+@@ -46,6 +46,7 @@ pybind11::dict Registrations() {
+     REGISTER_FFI_HANDLER(dict, moe_internode_combine_per_process,
+                          MoEInternodeCombinePerProcessHandler);
+ 
++#ifdef BUILD_CK_BACKEND
+     // Grouped GEMM
+     REGISTER_FFI_HANDLER(dict, ck_grouped_gemm, CKGroupedGemmHandler);
+     REGISTER_FFI_HANDLER(dict, ck_grouped_gemm_variable_k, CKGroupedGemmVariableKHandler);
+@@ -54,6 +55,7 @@ pybind11::dict Registrations() {
+     // Grouped GEMM FP8
+     REGISTER_FFI_HANDLER(dict, ck_grouped_gemm_fp8, CKGroupedGemmFP8Handler);
+     REGISTER_FFI_HANDLER(dict, ck_grouped_gemm_fp8_variable_k, CKGroupedGemmFP8VariableKHandler);
++#endif
+ 
+     // FP8 Quantization
+     REGISTER_FFI_HANDLER(dict, quantize_fp8_tensorwise, QuantizeFP8TensorwiseHandler);
+@@ -107,10 +109,12 @@ PYBIND11_MODULE(_C, m) {
+         .value("kFloat8E5M2FNUZ", DType::kFloat8E5M2FNUZ)
+         .value("kFloat8E8M0", DType::kFloat8E8M0);
+ 
++#ifdef BUILD_CK_BACKEND
+     m.def("get_ck_grouped_gemm_workspace_size", &GetCKGroupedGemmWorkspaceSize);
+     m.def("get_ck_grouped_gemm_fp8_workspace_size", &GetCKGroupedGemmFP8WorkspaceSize);
+     m.def("get_ck_grouped_gemm_fp8_variable_k_workspace_size",
+           &GetCKGroupedGemmFP8VariableKWorkspaceSize);
++#endif
+ 
+     m.def("get_quantize_fp8_tensorwise_workspace_size", &GetQuantizeFP8TensorwiseWorkspaceSize);
+     m.def("get_quantize_fp8_rowwise_workspace_size", &GetQuantizeFP8RowwiseWorkspaceSize);
+diff --git a/csrc/jax/grouped_gemm/ck_grouped_gemm.cpp b/csrc/jax/grouped_gemm/ck_grouped_gemm.cpp
+index f08ac30..57d1fdf 100644
+--- a/csrc/jax/grouped_gemm/ck_grouped_gemm.cpp
++++ b/csrc/jax/grouped_gemm/ck_grouped_gemm.cpp
+@@ -8,6 +8,8 @@
+ #include "primus_turbo/arch.h"
+ #include "primus_turbo/grouped_gemm.h"
+ 
++// Local patch: JAX grouped GEMM needs CK; skipped for the DeepEP-only build (PRIMUS_TURBO_BUILD_CK=0).
++#ifdef BUILD_CK_BACKEND
+ namespace primus_turbo::jax {
+ 
+ int64_t GetCKGroupedGemmWorkspaceSize(int32_t group_num) {
+@@ -499,3 +501,4 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(CKGroupedGemmFP8VariableKHandler, CKGroupedGemmFP8
+ );
+ 
+ } // namespace primus_turbo::jax
++#endif // BUILD_CK_BACKEND
+diff --git a/primus_turbo/jax/primitive/grouped_gemm/grouped_gemm.py b/primus_turbo/jax/primitive/grouped_gemm/grouped_gemm.py
+index 90032b8..61a99e2 100644
+--- a/primus_turbo/jax/primitive/grouped_gemm/grouped_gemm.py
++++ b/primus_turbo/jax/primitive/grouped_gemm/grouped_gemm.py
+@@ -12,7 +12,13 @@ from jax.core import ShapedArray
+ from jax.extend.core import Primitive
+ from jax.interpreters import xla
+ 
+-from primus_turbo.jax._C import get_ck_grouped_gemm_workspace_size
++try:
++    from primus_turbo.jax._C import get_ck_grouped_gemm_workspace_size
++except ImportError:  # local patch: built with PRIMUS_TURBO_BUILD_CK=0 (DeepEP only)
++
++    def get_ck_grouped_gemm_workspace_size(*_args, **_kwargs):
++        raise RuntimeError("primus_turbo was built without the CK backend; grouped GEMM is unavailable")
++
+ from primus_turbo.jax.primitive import ABSTRACT_EVAL_TABLE, IMPL_TABLE, LOWERING_TABLE
+ 
+ # ----------------------------------------
+diff --git a/primus_turbo/jax/primitive/grouped_gemm/grouped_gemm_fp8.py b/primus_turbo/jax/primitive/grouped_gemm/grouped_gemm_fp8.py
+index 030a272..382ad7a 100644
+--- a/primus_turbo/jax/primitive/grouped_gemm/grouped_gemm_fp8.py
++++ b/primus_turbo/jax/primitive/grouped_gemm/grouped_gemm_fp8.py
+@@ -12,10 +12,18 @@ from jax.core import ShapedArray
+ from jax.extend.core import Primitive
+ from jax.interpreters import xla
+ 
+-from primus_turbo.jax._C import (
+-    get_ck_grouped_gemm_fp8_variable_k_workspace_size,
+-    get_ck_grouped_gemm_fp8_workspace_size,
+-)
++try:
++    from primus_turbo.jax._C import (
++        get_ck_grouped_gemm_fp8_variable_k_workspace_size,
++        get_ck_grouped_gemm_fp8_workspace_size,
++    )
++except ImportError:  # local patch: built with PRIMUS_TURBO_BUILD_CK=0 (DeepEP only)
++
++    def _no_ck(*_args, **_kwargs):
++        raise RuntimeError("primus_turbo was built without the CK backend; grouped GEMM is unavailable")
++
++    get_ck_grouped_gemm_fp8_variable_k_workspace_size = get_ck_grouped_gemm_fp8_workspace_size = _no_ck
++
+ from primus_turbo.jax.primitive import ABSTRACT_EVAL_TABLE, IMPL_TABLE, LOWERING_TABLE
+ 
+ # ----------------------------------------

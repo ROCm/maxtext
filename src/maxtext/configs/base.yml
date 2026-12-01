@@ -430,6 +430,12 @@ use_gmm_v2: false
 # Whether to use the heuristic tiling function from Tokamax GMM v2, when use_gmm_v2=true.
 # When enabled, custom tile sizes (`wi_tile...`, `wo_tile...`) are ignored.
 use_gmm_v2_heuristic_tiling: false
+# FlyDSL MXFP8 expert GEMMs behind Primus-Turbo DeepEP, with dropless expert tiers sized by ragged_buffer_factor.
+use_flydsl_moe: false
+# With use_flydsl_moe: gate and up in one GEMM with silu(gate) * up in its epilogue (silu gate, prefuse_moe_weights).
+use_flydsl_glu_epilogue: false
+# With use_flydsl_moe: all-gather FSDP-sharded expert weights as MXFP8 instead of BF16.
+flydsl_mxfp8_fsdp_weight_gather: false
 
 norm_topk_prob: false # boolean to enable the top-k probability normalization. qwen3-specific normalization of router weights.
 
