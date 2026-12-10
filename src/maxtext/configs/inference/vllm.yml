@@ -90,6 +90,13 @@ logical_axis_rules: [
                       ['activation_embed', []],
                       # General Weights
                       ['mlp', ['attn_dp', 'model']],
+                      # `fused_mlp` emits one kernel of (embed, num_activations, mlp) in place of
+                      # wi_0/wi_1. Unmapped, the logical name falls through literally and becomes a
+                      # PartitionSpec naming a mesh axis present in no mesh, so `fused_mlp: true`
+                      # fails at parameter construction. The axis is len(mlp_activations) -- 2 for a
+                      # gated MLP -- so replicating it is the only sensible rule, and MlpBlock
+                      # already forces the matching activation unsharded on this axis.
+                      ['num_activations', []],
                       ['embed', []],
                       ['norm', []],
                       ['layers', []],

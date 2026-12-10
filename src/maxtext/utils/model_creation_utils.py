@@ -224,14 +224,17 @@ def _fuse_moe_weights(ckpt_tree, model_arrays_tree):
   """
 
   def _is_fusion_site(node):
-    """A ckpt-side dict that holds wi_0/wi_1 leaf siblings — the parent of a fusion."""
-    return (
-        isinstance(node, dict)
-        and "wi_0" in node
-        and "wi_1" in node
-        and not isinstance(node["wi_0"], dict)
-        and not isinstance(node["wi_1"], dict)
-    )
+    """A ckpt-side dict that holds wi_0/wi_1 siblings — the parent of a fusion.
+
+    The siblings are bare arrays for MoE but module subtrees holding ``kernel``
+    for the dense ``MlpBlock`` under ``fused_mlp``, so both are accepted. An
+    earlier version required non-dict siblings, which meant the dense layout
+    was never recognised: no fusion happened, ``_filter_to_model_keys`` then
+    dropped wi_0/wi_1 because the model only has ``wi``, and ``wi`` was left
+    deleted by ``_free_device_memory`` — surfacing much later as
+    ``Array has been deleted`` at the first forward pass.
+    """
+    return isinstance(node, dict) and "wi_0" in node and "wi_1" in node
 
   def _key_str(key):
     if hasattr(key, "key"):
@@ -252,14 +255,18 @@ def _fuse_moe_weights(ckpt_tree, model_arrays_tree):
         return None
     return node
 
-  def _maybe_fuse(path, ckpt_node):
-    if not _is_fusion_site(ckpt_node):
-      return ckpt_node
-    model_node = _lookup_model(path)
-    if not isinstance(model_node, dict) or "wi" not in model_node:
-      return ckpt_node
+  def _fuse_pair(wi_0, wi_1, wi_model):
+    """Combine the two projections into the single array the model expects.
 
-    wi_model = model_node["wi"]
+    The dense ``MlpBlock`` under ``fused_mlp`` *stacks* them on a
+    ``num_activations`` axis just before the mlp dim, so a plain stack is both
+    correct and TP-independent. MoE instead *concatenates* them into the last
+    axis, where each device must receive its own slice of both halves -- hence
+    the per-shard interleave below.
+    """
+    if wi_model.ndim == wi_0.ndim + 1 and wi_model.shape[-2] == 2:
+      return jnp.stack([wi_0, wi_1], axis=-2)
+
     axis = wi_model.ndim - 1
 
     # Determine the number of shards (TP degree) along the concatenated axis
@@ -295,16 +302,34 @@ def _fuse_moe_weights(ckpt_tree, model_arrays_tree):
       return arr_reshaped
 
     # Apply per-shard padding and chunking
-    padded_chunked_wi_0 = _pad_and_chunk(ckpt_node["wi_0"], target_half_dim)
-    padded_chunked_wi_1 = _pad_and_chunk(ckpt_node["wi_1"], target_half_dim)
+    padded_chunked_wi_0 = _pad_and_chunk(wi_0, target_half_dim)
+    padded_chunked_wi_1 = _pad_and_chunk(wi_1, target_half_dim)
 
     # Concatenate along the inner chunk dimension to interleave the shards
     # Shape becomes: (..., n_shards, target_chunk_size * 2)
     wi_interleaved = jnp.concatenate([padded_chunked_wi_0, padded_chunked_wi_1], axis=-1)
 
-    # Flatten the n_shards dimension back out to match the final model shape, drop wi_0/wi_1.
+    # Flatten the n_shards dimension back out to match the final model shape.
+    return wi_interleaved.reshape(*wi_model.shape)
+
+  def _maybe_fuse(path, ckpt_node):
+    if not _is_fusion_site(ckpt_node):
+      return ckpt_node
+    model_node = _lookup_model(path)
+    if not isinstance(model_node, dict) or "wi" not in model_node:
+      return ckpt_node
+
+    wi_0, wi_1, wi_model = ckpt_node["wi_0"], ckpt_node["wi_1"], model_node["wi"]
+
+    # MoE holds arrays directly; the dense MlpBlock nests them under `kernel`
+    # (and would nest a bias too). Fuse leaf by leaf so both layouts work.
+    if isinstance(wi_0, dict):
+      fused = {k: _fuse_pair(wi_0[k], wi_1[k], wi_model[k]) for k in wi_0 if k in wi_1 and k in wi_model}
+    else:
+      fused = _fuse_pair(wi_0, wi_1, wi_model)
+
     new_node = {k: v for k, v in ckpt_node.items() if k not in ("wi_0", "wi_1")}
-    new_node["wi"] = wi_interleaved.reshape(*wi_model.shape)
+    new_node["wi"] = fused
     return new_node
 
   return jax.tree_util.tree_map_with_path(_maybe_fuse, ckpt_tree, is_leaf=_is_fusion_site)
@@ -968,36 +993,61 @@ def from_pretrained(
             "Please check your load_parameters_path."
         )
 
+      def _unfused_half(arr):
+        """Shape and sharding of one half of a fused `wi`, as the checkpoint stores it.
+
+        Two fused layouts reach here and they differ in *where* the halves live:
+
+        * MoE concatenates them on the last axis, ``(..., 2 * mlp)``.
+        * The dense ``MlpBlock`` under ``fused_mlp`` stacks them on a
+          ``num_activations`` axis just before it, ``(..., num_activations, mlp)``.
+
+        Halving the last axis -- correct for MoE -- would turn the dense
+        ``(embed, 2, mlp)`` into ``(embed, 2, mlp/2)``, which matches no
+        checkpoint. Dropping the stack axis is what the dense layout needs, and
+        it also drops one entry from the PartitionSpec since the rank changes.
+        """
+        if arr.ndim >= 2 and arr.shape[-2] == 2:
+          shape, dropped_axis = arr.shape[:-2] + arr.shape[-1:], arr.ndim - 2
+        else:
+          shape, dropped_axis = arr.shape[:-1] + (arr.shape[-1] // 2,), None
+
+        sharding = arr.sharding
+        if dropped_axis is not None and isinstance(sharding, jax.sharding.NamedSharding):
+          spec = sharding.spec
+          kept = [spec[i] for i in range(len(spec)) if i != dropped_axis]
+          sharding = jax.sharding.NamedSharding(sharding.mesh, jax.sharding.PartitionSpec(*kept))
+        return jax.ShapeDtypeStruct(shape=shape, dtype=arr.dtype, sharding=sharding)
+
+      def _split_fused_wi(node):
+        """Mirror a fused `wi` node into the (wi_0, wi_1) pair the checkpoint holds.
+
+        `wi` is a bare array for MoE but a module subtree holding `kernel` for
+        the dense `MlpBlock`, so descend to the array rather than assuming a
+        leaf -- which is what raised `No attribute 'shape' in State`. Recursing
+        also makes the NNX ``{"value": ...}`` wrapper fall out for free, since
+        the result mirrors whatever structure came in.
+        """
+        if hasattr(node, "shape"):
+          half = _unfused_half(node)
+          return half, half
+        if hasattr(node, "items"):
+          first, second = {}, {}
+          for key, value in node.items():
+            first[key], second[key] = _split_fused_wi(value)
+          return first, second
+        return node, node
+
       def _adjust_target_for_moe_fusion(target, meta_tree, is_nnx):
+        del is_nnx  # structure is now mirrored from `target` rather than assumed
         if not hasattr(target, "items") or not hasattr(meta_tree, "items"):
           return target
         new_target = {}
         for k, v in target.items():
           if k == "wi" and "wi" not in meta_tree and "wi_0" in meta_tree and "wi_1" in meta_tree:
-            if not is_nnx:
-              arr = v
-              half_dim = arr.shape[-1] // 2
-              new_target["wi_0"] = jax.ShapeDtypeStruct(
-                  shape=arr.shape[:-1] + (half_dim,), dtype=arr.dtype, sharding=arr.sharding
-              )
-              new_target["wi_1"] = jax.ShapeDtypeStruct(
-                  shape=arr.shape[:-1] + (half_dim,), dtype=arr.dtype, sharding=arr.sharding
-              )
-            else:
-              arr = v["value"]
-              half_dim = arr.shape[-1] // 2
-              new_target["wi_0"] = {
-                  "value": jax.ShapeDtypeStruct(
-                      shape=arr.shape[:-1] + (half_dim,), dtype=arr.dtype, sharding=arr.sharding
-                  )
-              }
-              new_target["wi_1"] = {
-                  "value": jax.ShapeDtypeStruct(
-                      shape=arr.shape[:-1] + (half_dim,), dtype=arr.dtype, sharding=arr.sharding
-                  )
-              }
+            new_target["wi_0"], new_target["wi_1"] = _split_fused_wi(v)
           else:
-            new_target[k] = _adjust_target_for_moe_fusion(v, meta_tree.get(k, {}), is_nnx)
+            new_target[k] = _adjust_target_for_moe_fusion(v, meta_tree.get(k, {}), None)
 
         return new_target
 
