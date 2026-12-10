@@ -23,6 +23,14 @@ skip_jax_distributed_system: true
 scan_layers: false
 # Set weight dtype to bfloat16 as is done in vLLM
 weight_dtype: bfloat16
+# Emit the gated MLP's gate and up projections as one dot rather than two, as
+# vLLM's own MergedColumnParallelLinear does. Worth ~21 us per layer on gfx950 --
+# measured at -9.0% on llama3.1-8b (944.9 -> 860.1 ms) and -6.2% on qwen3-32b
+# (2907.7 -> 2728.1) -- because a GEMM launch costs about that much regardless of
+# how much weight it moves. Requires the `num_activations` axis rule below.
+# Note this changes the parameter layout: one `wi` of (embed, num_activations,
+# mlp) in place of wi_0/wi_1, so checkpoint conversion must match.
+fused_mlp: true
 # Allow model config to be overridden by CLI kwargs
 override_model_config: true
 
