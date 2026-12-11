@@ -39,6 +39,7 @@ from maxtext.utils.model_creation_utils import (
     _fuse_moe_halves_concatenated,
     _fused_moe_kernel_uses_ep,
     _logical_partition_specs,
+    _split_dense_fused_wi,
     _stored_shape_evenly_shardable,
     _zero_pad_axis,
 )
@@ -379,6 +380,128 @@ class TestFuseMoeWeights(unittest.TestCase):
     out = _fuse_moe_weights(ckpt, model, self.config)
     self.assertEqual(out["layers"]["0"]["moe"]["wi"].shape, (2, 4, 6))
     np.testing.assert_array_equal(out["layers"]["0"]["other"], other)
+
+
+class TestFuseDenseMlpWeights(unittest.TestCase):
+  """The dense `fused_mlp` layout, which differs from MoE's in both respects.
+
+  MoE holds `wi` as a bare array and concatenates the halves into its last
+  axis. The dense `MlpBlock` nests them under `kernel` and *stacks* them on a
+  `num_activations` axis just before the mlp dim, so `wi` is one rank above the
+  halves the checkpoint stores.
+
+  Gate and up have identical shapes, so a wrong slot order or a per-shard
+  interleave produces a model that loads cleanly and generates nonsense. Every
+  assertion here is therefore element-wise on the slots, not on shapes alone.
+  """
+
+  def setUp(self):
+    super().setUp()
+    self.config = unittest.mock.MagicMock(attention="dot_product")
+
+  def _halves(self):
+    return (
+        np.ones((4, 3), dtype=np.float32),
+        2 * np.ones((4, 3), dtype=np.float32),
+    )
+
+  def test_stacks_nested_kernels_into_the_right_slots(self):
+    """The regression guard: this is the layout `MlpBlock` actually produces.
+
+    Before the fix `_is_fusion_site` rejected dict-valued wi_0/wi_1, so nothing
+    was fused, `_filter_to_model_keys` dropped them, and `wi` was left deleted.
+    """
+    wi_0, wi_1 = self._halves()
+    ckpt = {"wi_0": {"kernel": wi_0}, "wi_1": {"kernel": wi_1}, "wo": {"kernel": np.zeros((3, 4))}}
+    model = {"wi": {"kernel": np.zeros((4, 2, 3), dtype=np.float32)}, "wo": {"kernel": np.zeros((3, 4))}}
+
+    out = _fuse_moe_weights(ckpt, model, self.config)
+
+    self.assertNotIn("wi_0", out)
+    self.assertEqual(out["wi"]["kernel"].shape, (4, 2, 3))
+    np.testing.assert_array_equal(out["wi"]["kernel"][:, 0, :], wi_0)
+    np.testing.assert_array_equal(out["wi"]["kernel"][:, 1, :], wi_1)
+
+  def test_stacks_bare_arrays_into_the_right_slots(self):
+    """The same layout unnested. Documents the semantics; does not guard them.
+
+    The pre-fix concat-and-reshape happened to produce this very result at one
+    shard -- `pad_amount` goes negative so nothing is inserted, and the final
+    reshape just undoes the concat. For bare arrays the dense defect only
+    appears at TP > 1, which a numpy test cannot reach.
+    """
+    wi_0, wi_1 = self._halves()
+
+    out = _fuse_moe_weights({"wi_0": wi_0, "wi_1": wi_1}, {"wi": np.zeros((4, 2, 3))}, self.config)
+
+    np.testing.assert_array_equal(out["wi"][:, 0, :], wi_0)
+    np.testing.assert_array_equal(out["wi"][:, 1, :], wi_1)
+
+  def test_moe_layout_is_not_treated_as_dense(self):
+    """A MoE `wi` has the same rank as its halves, so it must take the MoE path.
+
+    Guards the discriminator rather than the arithmetic: were it to misfire,
+    the concat-and-interleave branch would be skipped for real MoE weights.
+    """
+    wi_0, wi_1 = np.ones((2, 4, 3), dtype=np.float32), 2 * np.ones((2, 4, 3), dtype=np.float32)
+
+    out = _fuse_moe_weights({"wi_0": wi_0, "wi_1": wi_1}, {"wi": np.zeros((2, 4, 6))}, self.config)
+
+    self.assertEqual(out["wi"].shape, (2, 4, 6))
+    np.testing.assert_array_equal(out["wi"][..., :3], wi_0)
+    np.testing.assert_array_equal(out["wi"][..., 3:], wi_1)
+
+  def test_no_op_when_the_model_is_unfused(self):
+    ckpt = {"wi_0": {"kernel": np.ones((4, 3))}, "wi_1": {"kernel": np.ones((4, 3))}}
+    model = {"wi_0": {"kernel": np.zeros((4, 3))}, "wi_1": {"kernel": np.zeros((4, 3))}}
+
+    out = _fuse_moe_weights(ckpt, model, self.config)
+
+    self.assertIn("wi_0", out)
+    self.assertNotIn("wi", out)
+
+
+class TestSplitDenseFusedWi(unittest.TestCase):
+  """The restore target: a fused `wi` split back into the halves on disk.
+
+  `_adjust_target_for_moe_fusion` assumed `wi` was a leaf array and sized the
+  halves by halving its last axis. Neither holds for the dense layout, and the
+  two failures were `KeyError: 'value'` / `AttributeError: No attribute
+  'shape' in State` and a target of the wrong shape.
+  """
+
+  def _struct(self, shape, spec=None):
+    sharding = None
+    if spec is not None:
+      mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+      sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(*spec))
+    return jax.ShapeDtypeStruct(shape, jnp.float32, sharding=sharding)
+
+  def test_drops_the_stack_axis_not_half_the_last(self):
+    wi_0, wi_1 = _split_dense_fused_wi(self._struct((4, 2, 3)))
+
+    # Halving the last axis -- right for MoE -- would give (4, 2, 1) here.
+    self.assertEqual(wi_0.shape, (4, 3))
+    self.assertEqual(wi_1.shape, (4, 3))
+
+  def test_descends_through_kernel_and_value_wrappers(self):
+    """The dense block nests `kernel`; the NNX path adds a `value` wrapper."""
+    node = {"kernel": {"value": self._struct((4, 2, 3))}}
+
+    wi_0, wi_1 = _split_dense_fused_wi(node)
+
+    self.assertEqual(wi_0["kernel"]["value"].shape, (4, 3))
+    self.assertEqual(wi_1["kernel"]["value"].shape, (4, 3))
+
+  def test_drops_the_matching_partition_spec_entry(self):
+    """Dropping the stack axis changes the rank, so the spec must shrink too."""
+    wi_0, _ = _split_dense_fused_wi(self._struct((4, 2, 3), spec=(None, None, "y")))
+
+    self.assertEqual(tuple(wi_0.sharding.spec), (None, "y"))
+
+  def test_returns_none_for_a_moe_wi(self):
+    """Same rank as its halves, so the MoE branch must keep it."""
+    self.assertIsNone(_split_dense_fused_wi(self._struct((2, 4, 6))))
 
 
 class TestFusedMoeKernelUsesEp(unittest.TestCase):
