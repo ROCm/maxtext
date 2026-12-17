@@ -603,10 +603,13 @@ def validate_train_config(config):
     )
 
   if config.packing and config.dataset_type == "synthetic":
-    max_logging.log(
-        "WARNING: Sequence packing is essentially ignored for synthetic data. "
-        "Please use a real dataset to use sequence packing."
-    )
+    if config.max_segments_per_seq >= 2:
+      max_logging.log(
+          f"Synthetic data with packing: each row holds 2 to {config.max_segments_per_seq} random segments "
+          "(max_segments_per_seq), so attention runs per segment as it does for packed real data."
+      )
+    else:
+      max_logging.log("WARNING: Synthetic data with packing holds one segment per row unless max_segments_per_seq >= 2.")
 
 
 def validate_completed_steps(completed_steps: int, config_steps: int):

@@ -2107,6 +2107,39 @@ class CudnnTePackedSequenceDescriptorTest(unittest.TestCase):
         "even when AttentionOp holds none because attention dropout is off.",
     )
 
+  def test_packed_synthetic_data_uses_thd(self):
+    """Packed synthetic batches take the THD path like packed real data.
+
+    With packing, the synthetic pipeline gives each row 2..max_segments_per_seq segments
+    (`_make_packed_segment_ids`). The dense-mask branch would hand TE a [B, 1, S, S] mask,
+    which TE fused attention treats as padding only: it keeps the first segment of each
+    row and zeroes the rest.
+    """
+
+    class SequenceDescriptor:
+      calls = []
+
+      @classmethod
+      def from_segment_ids_and_pos(cls, **kwargs):
+        cls.calls.append(kwargs)
+        return kwargs
+
+    config = types.SimpleNamespace(
+        context_sharding="context",
+        context_parallel_strategy="ring",
+        context_parallel_load_balance=False,
+        packing=True,
+        dataset_type="synthetic",
+        max_segments_per_seq=4,
+        head_dim=2,
+        attention_kernel="cudnn_flash_te",
+    )
+    output, descriptor_calls = self._call_te_attention(SequenceDescriptor, config=config)
+
+    self.assertEqual(len(descriptor_calls), 1)
+    self.assertTrue(descriptor_calls[0]["is_thd"])
+    self.assertIs(output, descriptor_calls[0])
+
   def test_packed_attention_sequence_descriptor_uses_thd_metadata_with_legacy_fallback(self):
     class SequenceDescriptor:
       calls = []

@@ -57,6 +57,7 @@ class MockConfig:
   gradient_accumulation_steps: int = 1
   packing: bool = False
   dataset_type: str = "synthetic"
+  max_segments_per_seq: int = 32
 
   # Fields needed for create_training_optimizer
   opt_type: str = "adamw"
@@ -267,11 +268,22 @@ class TestValidateTrainConfig(unittest.TestCase):
     config = MockConfig(quantization="fp8", gradient_accumulation_steps=1)
     validate_train_config(config)  # Should not raise
 
-  def test_packing_with_synthetic_data_logs_warning(self):
-    """Verifies no exception for packing + synthetic (just logs a warning)."""
-    config = MockConfig(packing=True, dataset_type="synthetic")
-    # Should not raise - just log a warning
-    validate_train_config(config)
+  def test_packing_with_synthetic_data_logs_segments(self):
+    """Packed synthetic data holds 2..max_segments_per_seq segments per row: logged, no exception."""
+    config = MockConfig(packing=True, dataset_type="synthetic", max_segments_per_seq=32)
+    with mock.patch.object(train_utils.max_logging, "log") as log:
+      validate_train_config(config)
+    messages = " ".join(str(call.args[0]) for call in log.call_args_list)
+    self.assertIn("2 to 32 random segments", messages)
+    self.assertNotIn("essentially ignored", messages)
+
+  def test_packing_with_synthetic_data_single_segment_logs_warning(self):
+    """With max_segments_per_seq < 2 the synthetic pipeline hands out one segment per row: warns, no exception."""
+    config = MockConfig(packing=True, dataset_type="synthetic", max_segments_per_seq=1)
+    with mock.patch.object(train_utils.max_logging, "log") as log:
+      validate_train_config(config)
+    messages = " ".join(str(call.args[0]) for call in log.call_args_list)
+    self.assertIn("one segment per row", messages)
 
   def test_local_dataset_path_logs_warning(self):
     """Verifies no exception for local dataset_path (just logs a warning)."""

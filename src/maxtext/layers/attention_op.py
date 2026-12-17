@@ -3146,7 +3146,7 @@ class AttentionOp(nnx.Module):
     # Handle packing configurations
     # Only the attention-sinks path lazy_inits, and only it reads this.
     dummy_attn_mask = None
-    if self.config.packing and self.config.dataset_type != "synthetic":
+    if self.config.packing:
       if using_context_parallelism and not using_load_balanced_ring_cp:
         raise ValueError("Packing is only supported for load balanced ring attention with context parallelism.")
       qkv_layout = "THD_THD_THD"  # Packed format: 'T3HD', 'THD_T2HD' or 'THD_THD_THD'
@@ -3183,8 +3183,9 @@ class AttentionOp(nnx.Module):
       attn_mask = None
       mask_type = "causal"
     else:
-      # Dense BSHD layout: no context parallelism, and either packing is off or
-      # dataset_type is "synthetic", which keeps the non-THD layout.
+      # Dense BSHD layout: no context parallelism and packing is off. Packed batches, synthetic
+      # ones included, must take the THD branch above: this mask carries padding only, and TE
+      # keeps just the first segment of a row with several.
       # TE `padding_causal` does not apply a dense ndarray as an attention pattern: it
       # `logical_not`s it and sums to seqlens. A causal/SWA bitmap therefore collapses
       # seqlens to the window (local) instead of the sequence length. Build the mask as
